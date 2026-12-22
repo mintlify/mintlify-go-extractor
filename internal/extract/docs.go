@@ -11,8 +11,11 @@ import (
 const deprecatedPrefix = "Deprecated: "
 
 var (
-	linkCandidate  = regexp.MustCompile(`\[([^\[\]\n]+)\]`)
-	linkDefinition = regexp.MustCompile(`^ {0,3}\[([^\[\]\n]+)\]:`)
+	linkCandidate = regexp.MustCompile(`\[([^\[\]\n]+)\]`)
+	// A link reference definition: a label, a destination, and an optional
+	// title with nothing after it. The destination may be on the next line.
+	linkDefinition = regexp.MustCompile(`^ {0,3}\[([^\[\]\n]+)\]:[ \t]*(<[^<>\n]*>|[^\s<]\S*)?` +
+		`(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*$`)
 	// A URI autolink, an email autolink, or an HTML open/closing tag, per
 	// CommonMark (attribute values may be quoted and contain anything but their
 	// quote); any other <...> is plain text.
@@ -113,23 +116,18 @@ func (r *docRenderer) isPrivate(importPath string) bool {
 // paragraph; otherwise it is literal text.
 func (r *docRenderer) resolveLinks(text string) string {
 	lines := strings.Split(strings.Trim(text, "\n"), "\n")
-	defined := map[string]bool{}
-	for _, line := range lines {
-		if match := linkDefinition.FindStringSubmatch(line); match != nil {
-			defined[strings.ToLower(match[1])] = true
-		}
-	}
+	definitions, defined := linkDefinitions(lines)
 	for i := 0; i < len(lines); {
 		if end := fencedBlockEnd(lines, i); end > i {
 			i = end
 			continue
 		}
-		if !startsParagraph(lines[i]) {
+		if definitions[i] || !startsParagraph(lines[i]) {
 			i++
 			continue
 		}
 		end := i + 1
-		for end < len(lines) && !atxHeading(lines[i]) && continuesParagraph(lines, end) {
+		for end < len(lines) && !atxHeading(lines[i]) && !definitions[end] && continuesParagraph(lines, end) {
 			end++
 		}
 		resolved := strings.Split(r.resolveParagraph(strings.Join(lines[i:end], "\n"), defined), "\n")
@@ -139,8 +137,45 @@ func (r *docRenderer) resolveLinks(text string) string {
 	return strings.Join(lines, "\n")
 }
 
+// linkDefinitions reports which lines are link reference definitions, and the
+// labels they define. A definition cannot interrupt a paragraph, so prose that
+// happens to wrap onto a line such as "[Client]: how many" or "[Client]:" is not
+// one. A URL is still taken as a definition there, because Go doc comments often
+// put link targets directly under the text.
+func linkDefinitions(lines []string) ([]bool, map[string]bool) {
+	definitions := make([]bool, len(lines))
+	defined := map[string]bool{}
+	inParagraph := false
+	for i := 0; i < len(lines); {
+		if end := fencedBlockEnd(lines, i); end > i {
+			inParagraph = false
+			i = end
+			continue
+		}
+		line := lines[i]
+		if match := linkDefinition.FindStringSubmatch(line); match != nil {
+			destination := match[2]
+			if destination == "" && i+1 < len(lines) {
+				if words := strings.Fields(lines[i+1]); len(words) == 1 {
+					destination = words[0]
+				}
+			}
+			if destination != "" && (!inParagraph || strings.Contains(destination, "://")) {
+				definitions[i] = true
+				defined[strings.ToLower(match[1])] = true
+				inParagraph = false
+				i++
+				continue
+			}
+		}
+		inParagraph = strings.TrimSpace(line) != "" && !atxHeading(line) && (inParagraph || startsParagraph(line))
+		i++
+	}
+	return definitions, defined
+}
+
 func startsParagraph(line string) bool {
-	return strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "\t") && lineIndent(line) < 4 && !linkDefinition.MatchString(line)
+	return strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "\t") && lineIndent(line) < 4
 }
 
 // An ATX heading is a single-line block of its own: indented code may follow it
@@ -166,7 +201,7 @@ func atxHeading(line string) bool {
 // fence or an ATX heading interrupts the paragraph instead.
 func continuesParagraph(lines []string, i int) bool {
 	line := lines[i]
-	return strings.TrimSpace(line) != "" && fencedBlockEnd(lines, i) == i && !atxHeading(line) && !linkDefinition.MatchString(line)
+	return strings.TrimSpace(line) != "" && fencedBlockEnd(lines, i) == i && !atxHeading(line)
 }
 
 func lineIndent(line string) int {
